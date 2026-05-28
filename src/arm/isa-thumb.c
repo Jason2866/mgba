@@ -8,6 +8,13 @@
 #include <mgba/internal/arm/isa-inlines.h>
 #include <mgba/internal/arm/emitter-thumb.h>
 
+#ifdef MGBA_STANDALONE
+#include <esp_attr.h>
+#define MGBA_HOT IRAM_ATTR
+#else
+#define MGBA_HOT
+#endif
+
 // Instruction definitions
 // Beware pre-processor insanity
 
@@ -56,7 +63,7 @@
 	currentCycles += cpu->memory.activeNonseqCycles16 - cpu->memory.activeSeqCycles16;
 
 #define DEFINE_INSTRUCTION_THUMB(NAME, BODY) \
-	static void _ThumbInstruction ## NAME (struct ARMCore* cpu, unsigned opcode) {  \
+	MGBA_HOT static void _ThumbInstruction ## NAME (struct ARMCore* cpu, unsigned opcode) {  \
 		int currentCycles = THUMB_PREFETCH_CYCLES; \
 		BODY; \
 		cpu->cycles += currentCycles; \

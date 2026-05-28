@@ -5,6 +5,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 #include <mgba/gba/core.h>
 
+#include <mgba/core/config.h>
 #include <mgba/core/core.h>
 #include <mgba/core/log.h>
 #include <mgba/core/serialize.h>
@@ -1628,8 +1629,15 @@ static void _GBACoreEndVideoLog(struct mCore* core) {
 
 struct mCore* GBACoreCreate(void) {
 	struct GBACore* gbacore = malloc(sizeof(*gbacore));
+	// Upstream mGBA relies on every code path that touches a field to set it,
+	// but the GBA struct inside gbacore has plenty that GBAInit doesn't zero
+	// (e.g. romVf only gets cleared once GBALoadROM is called). On ESP32 with
+	// malloc returning recycled blocks, stale values trip GBAUnloadROM into
+	// dereferencing garbage function pointers. Zero everything up front.
+	memset(gbacore, 0, sizeof(*gbacore));
 	struct mCore* core = &gbacore->d;
 	memset(&core->opts, 0, sizeof(core->opts));
+	mCoreConfigInit(&core->config, "esp-mgba");
 	core->cpu = NULL;
 	core->board = NULL;
 	core->debugger = NULL;

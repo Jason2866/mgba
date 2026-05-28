@@ -18,6 +18,37 @@
 #include <mgba-util/memory.h>
 #include <mgba-util/vfs.h>
 
+#ifdef MGBA_STANDALONE
+#include <esp_attr.h>
+#include <esp_heap_caps.h>
+#define MGBA_HOT IRAM_ATTR
+#else
+#define MGBA_HOT
+#endif
+
+#ifdef MGBA_ROM_CACHE
+#include "rom_cache.h"
+// When the ROM is being demand-paged from SD, reads go through the cache
+// instead of `memory->rom`. The active GBA virtual-address page is tracked
+// in g_rom_cache_pc_lo/hi so ARM step can detect crossings cheaply.
+uint32_t g_rom_cache_pc_lo = 0xFFFFFFFFu;
+uint32_t g_rom_cache_pc_hi = 0;
+// Cache is enabled only when a paged ROM is in use; full in-memory ROMs read
+// directly from memory->rom for zero overhead.
+#define MGBA_ROM_READ32(addr) \
+	(rom_cache_active() ? rom_cache_load32(addr) : ({ uint32_t _v; LOAD_32(_v, (addr), memory->rom); _v; }))
+#define MGBA_ROM_READ16(addr) \
+	(rom_cache_active() ? rom_cache_load16(addr) : ({ uint16_t _v; LOAD_16(_v, (addr), memory->rom); _v; }))
+#define MGBA_ROM_READ8(addr) \
+	(rom_cache_active() ? rom_cache_load8(addr) : ((const uint8_t*)memory->rom)[(addr)])
+#define MGBA_ROM_BACKED      (rom_cache_active() || memory->rom != NULL)
+#else
+#define MGBA_ROM_READ32(addr) ({ uint32_t _v; LOAD_32(_v, (addr), memory->rom); _v; })
+#define MGBA_ROM_READ16(addr) ({ uint16_t _v; LOAD_16(_v, (addr), memory->rom); _v; })
+#define MGBA_ROM_READ8(addr)  (((const uint8_t*)memory->rom)[(addr)])
+#define MGBA_ROM_BACKED       (memory->rom != NULL)
+#endif
+
 #define IDLE_LOOP_THRESHOLD 10000
 
 mLOG_DEFINE_CATEGORY(GBA_MEM, "GBA Memory", "gba.memory");
@@ -90,8 +121,26 @@ void GBAMemoryInit(struct GBA* gba) {
 	gba->memory.agbPrintBuffer = NULL;
 	gba->memory.agbPrintBufferBackup = NULL;
 
+#ifdef MGBA_STANDALONE
+	// Split EWRAM (256 KiB) into PSRAM and IWRAM (32 KiB) into INTERNAL DRAM.
+	// IWRAM holds the ARM stack and is hit several times per emulated ARM
+	// instruction — keeping it in zero-wait SRAM gives a big speedup. EWRAM
+	// is large but accessed in longer sequential bursts that PSRAM L2 cache
+	// handles well.
+	gba->memory.wram = heap_caps_aligned_calloc(64, 1, GBA_SIZE_EWRAM,
+	                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!gba->memory.wram) {
+		gba->memory.wram = anonymousMemoryMap(GBA_SIZE_EWRAM);
+	}
+	gba->memory.iwram = heap_caps_aligned_calloc(64, 1, GBA_SIZE_IWRAM,
+	                                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+	if (!gba->memory.iwram) {
+		gba->memory.iwram = anonymousMemoryMap(GBA_SIZE_IWRAM);
+	}
+#else
 	gba->memory.wram = anonymousMemoryMap(GBA_SIZE_EWRAM + GBA_SIZE_IWRAM);
 	gba->memory.iwram = &gba->memory.wram[GBA_SIZE_EWRAM >> 2];
+#endif
 
 	GBADMAInit(gba);
 	GBAUnlCartInit(gba);
@@ -102,7 +151,16 @@ void GBAMemoryInit(struct GBA* gba) {
 }
 
 void GBAMemoryDeinit(struct GBA* gba) {
+#ifdef MGBA_STANDALONE
+	if (gba->memory.wram) {
+		mappedMemoryFree(gba->memory.wram, GBA_SIZE_EWRAM);
+	}
+	if (gba->memory.iwram) {
+		mappedMemoryFree(gba->memory.iwram, GBA_SIZE_IWRAM);
+	}
+#else
 	mappedMemoryFree(gba->memory.wram, GBA_SIZE_EWRAM + GBA_SIZE_IWRAM);
+#endif
 	if (gba->memory.rom) {
 		mappedMemoryFree(gba->memory.rom, gba->memory.romSize);
 	}
@@ -290,9 +348,20 @@ static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t address) {
 		} else {
 			cpu->memory.activeMask &= -WORD_SIZE_ARM;
 		}
+#ifdef MGBA_ROM_CACHE
+		// In paged-ROM mode the activeRegion/Mask are page-scoped, so we must
+		// re-enter the switch to remap whenever PC crosses a page boundary.
+		bool in_rom = (newRegion >= GBA_REGION_ROM0 && newRegion <= GBA_REGION_ROM2_EX);
+		bool need_remap = in_rom && rom_cache_active() &&
+		                  (address < g_rom_cache_pc_lo || address >= g_rom_cache_pc_hi);
+		if (!need_remap && (newRegion < GBA_REGION_ROM0 || (address & (GBA_SIZE_ROM0 - 1)) < memory->romSize)) {
+			return;
+		}
+#else
 		if (newRegion < GBA_REGION_ROM0 || (address & (GBA_SIZE_ROM0 - 1)) < memory->romSize) {
 			return;
 		}
+#endif
 	}
 
 	if (memory->activeRegion == GBA_REGION_BIOS) {
@@ -342,8 +411,24 @@ static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t address) {
 	case GBA_REGION_ROM2:
 	case GBA_REGION_ROM2_EX:
 		cpu->memory.accessSource = mACCESS_PROGRAM;
-		cpu->memory.activeRegion = memory->rom;
-		cpu->memory.activeMask = memory->romMask;
+#ifdef MGBA_ROM_CACHE
+		if (rom_cache_active()) {
+			uint32_t rom_off = address & memory->romMask;
+			const uint8_t *slot = rom_cache_page_for_addr(rom_off);
+			// Point activeRegion directly at the cached page; use PAGE_MASK so
+			// LOAD_32(pc & PAGE_MASK, activeRegion) = slot + offset_within_page.
+			// PC crossing the page is detected in ARMStep and triggers a
+			// re-entry of setActiveRegion to remap.
+			cpu->memory.activeRegion = (uint32_t*)slot;
+			cpu->memory.activeMask = ROM_CACHE_PAGE_MASK;
+			g_rom_cache_pc_lo = address & ~(uint32_t)ROM_CACHE_PAGE_MASK;
+			g_rom_cache_pc_hi = g_rom_cache_pc_lo + ROM_CACHE_PAGE_SIZE;
+		} else
+#endif
+		{
+			cpu->memory.activeRegion = memory->rom;
+			cpu->memory.activeMask = memory->romMask;
+		}
 		if ((address & (GBA_SIZE_ROM0 - 1)) < memory->romSize) {
 			break;
 		}
@@ -375,6 +460,14 @@ static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t address) {
 	cpu->memory.activeNonseqCycles32 = memory->waitstatesNonseq32[memory->activeRegion];
 	cpu->memory.activeNonseqCycles16 = memory->waitstatesNonseq16[memory->activeRegion];
 	cpu->memory.activeMask &= -(cpu->cpsr.t ? WORD_SIZE_THUMB : WORD_SIZE_ARM);
+#ifdef MGBA_ROM_CACHE
+	// Non-ROM regions and the no-cache (full-load) case don't need page checks;
+	// keep the ARM-step fast path always-succeeding via an open window.
+	if (!rom_cache_active() || newRegion < GBA_REGION_ROM0 || newRegion > GBA_REGION_ROM2_EX) {
+		g_rom_cache_pc_lo = 0;
+		g_rom_cache_pc_hi = 0xFFFFFFFFu;
+	}
+#endif
 }
 
 #define LOAD_BAD \
@@ -425,7 +518,7 @@ static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t address) {
 #define LOAD_CART \
 	wait += waitstatesRegion[address >> BASE_OFFSET]; \
 	if ((address & (GBA_SIZE_ROM0 - 4)) < memory->romSize) { \
-		LOAD_32(value, address & (GBA_SIZE_ROM0 - 4), memory->rom); \
+		value = MGBA_ROM_READ32(address & (GBA_SIZE_ROM0 - 4)); \
 	} else if (memory->unl.type == GBA_UNL_CART_VFAME) { \
 		value = GBAVFameGetPatternValue(address, 32); \
 	} else { \
@@ -473,7 +566,7 @@ uint32_t GBALoadBad(struct ARMCore* cpu) {
 	return value;
 }
 
-uint32_t GBALoad32(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
+MGBA_HOT uint32_t GBALoad32(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	uint32_t value = 0;
@@ -532,7 +625,7 @@ uint32_t GBALoad32(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
 	return ROR(value, rotate);
 }
 
-uint32_t GBALoad16(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
+MGBA_HOT uint32_t GBALoad16(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	uint32_t value = 0;
@@ -590,7 +683,7 @@ uint32_t GBALoad16(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
 	case GBA_REGION_ROM2:
 		wait = memory->waitstatesNonseq16[address >> BASE_OFFSET];
 		if ((address & (GBA_SIZE_ROM0 - 2)) < memory->romSize) {
-			LOAD_16(value, address & (GBA_SIZE_ROM0 - 2), memory->rom);
+			value = MGBA_ROM_READ16(address & (GBA_SIZE_ROM0 - 2));
 		} else if (memory->unl.type == GBA_UNL_CART_VFAME) {
 			value = GBAVFameGetPatternValue(address, 16);
 		} else if ((address & (GBA_SIZE_ROM0 - 2)) >= AGB_PRINT_BASE) {
@@ -615,7 +708,7 @@ uint32_t GBALoad16(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
 		} else if ((address & 0x0DFC0000) >= 0x0DF80000 && memory->hw.devices & HW_EREADER) {
 			value = GBACartEReaderRead(&memory->ereader, address);
 		} else if ((address & (GBA_SIZE_ROM0 - 2)) < memory->romSize) {
-			LOAD_16(value, address & (GBA_SIZE_ROM0 - 2), memory->rom);
+			value = MGBA_ROM_READ16(address & (GBA_SIZE_ROM0 - 2));
 		} else if (memory->unl.type == GBA_UNL_CART_VFAME) {
 			value = GBAVFameGetPatternValue(address, 16);
 		} else {
@@ -647,7 +740,7 @@ uint32_t GBALoad16(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
 	return ROR(value, rotate);
 }
 
-uint32_t GBALoad8(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
+MGBA_HOT uint32_t GBALoad8(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	uint32_t value = 0;
@@ -706,7 +799,7 @@ uint32_t GBALoad8(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
 	case GBA_REGION_ROM2_EX:
 		wait = memory->waitstatesNonseq16[address >> BASE_OFFSET];
 		if ((address & (GBA_SIZE_ROM0 - 1)) < memory->romSize) {
-			value = ((uint8_t*) memory->rom)[address & (GBA_SIZE_ROM0 - 1)];
+			value = MGBA_ROM_READ8(address & (GBA_SIZE_ROM0 - 1));
 		} else if (memory->unl.type == GBA_UNL_CART_VFAME) {
 			value = GBAVFameGetPatternValue(address, 8);
 		} else {
@@ -822,7 +915,7 @@ uint32_t GBALoad8(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
 #define STORE_BAD \
 	mLOG(GBA_MEM, GAME_ERROR, "Bad memory Store32: 0x%08X", address);
 
-void GBAStore32(struct ARMCore* cpu, uint32_t address, int32_t value, int* cycleCounter) {
+MGBA_HOT void GBAStore32(struct ARMCore* cpu, uint32_t address, int32_t value, int* cycleCounter) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	int wait = 0;
@@ -874,7 +967,7 @@ void GBAStore32(struct ARMCore* cpu, uint32_t address, int32_t value, int* cycle
 	}
 }
 
-void GBAStore16(struct ARMCore* cpu, uint32_t address, int16_t value, int* cycleCounter) {
+MGBA_HOT void GBAStore16(struct ARMCore* cpu, uint32_t address, int16_t value, int* cycleCounter) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	int wait = 0;
@@ -1019,7 +1112,7 @@ void GBAStore16(struct ARMCore* cpu, uint32_t address, int16_t value, int* cycle
 	}
 }
 
-void GBAStore8(struct ARMCore* cpu, uint32_t address, int8_t value, int* cycleCounter) {
+MGBA_HOT void GBAStore8(struct ARMCore* cpu, uint32_t address, int8_t value, int* cycleCounter) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	int wait = 0;
@@ -1900,8 +1993,26 @@ void _pristineCow(struct GBA* gba) {
 	if (!gba->isPristine) {
 		return;
 	}
+#ifdef MGBA_ROM_CACHE
+	if (rom_cache_active()) {
+		// Cache slot 0 is pinned and writable; GPIO/RTC writes land there
+		// transparently. We can't allocate a 32 MiB RW copy on a 16 MiB PSRAM
+		// board, and we don't need to. Just declare the ROM no longer pristine.
+		gba->isPristine = false;
+		return;
+	}
+#endif
 #if !defined(FIXED_ROM_BUFFER) && !defined(__wii__)
 	void* newRom = anonymousMemoryMap(GBA_SIZE_ROM0);
+	if (!newRom) {
+		// Embedded-target fallback: we can't always afford a 32 MiB shadow
+		// copy. On ESP32 the ROM buffer is already malloc'd and writable, so
+		// we can just continue using it directly. GPIO/RTC writes will land
+		// in that buffer (and won't be persisted to the SD file, which is
+		// the same semantics the COW copy would have provided).
+		gba->isPristine = false;
+		return;
+	}
 	memcpy(newRom, gba->memory.rom, gba->memory.romSize);
 	memset(((uint8_t*) newRom) + gba->memory.romSize, 0xFF, GBA_SIZE_ROM0 - gba->memory.romSize);
 	if (gba->cpu->memory.activeRegion == gba->memory.rom) {

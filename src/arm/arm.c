@@ -9,6 +9,33 @@
 #include <mgba/internal/arm/isa-inlines.h>
 #include <mgba/internal/arm/isa-thumb.h>
 
+#ifdef MGBA_STANDALONE
+#include <esp_attr.h>
+#define MGBA_HOT IRAM_ATTR
+#else
+#define MGBA_HOT
+#endif
+
+#ifdef MGBA_ROM_CACHE
+// Defined in gba/memory.c. While PC stays in [lo, hi) the prefetch path
+// can dereference cpu->memory.activeRegion directly; once PC crosses out of
+// the cached page, we re-enter setActiveRegion to remap the cache slot.
+// For non-ROM regions setActiveRegion sets lo=0, hi=0xFFFFFFFF so this is
+// effectively a no-op outside ROM execution.
+extern uint32_t g_rom_cache_pc_lo;
+extern uint32_t g_rom_cache_pc_hi;
+static inline IRAM_ATTR void rom_cache_check_pc(struct ARMCore *cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC];
+	if (__builtin_expect(pc >= g_rom_cache_pc_lo && pc < g_rom_cache_pc_hi, 1)) {
+		return;
+	}
+	cpu->memory.setActiveRegion(cpu, pc);
+}
+#define MGBA_ROM_CACHE_CHECK_PC(cpu) rom_cache_check_pc(cpu)
+#else
+#define MGBA_ROM_CACHE_CHECK_PC(cpu) ((void)0)
+#endif
+
 void ARMSetPrivilegeMode(struct ARMCore* cpu, enum PrivilegeMode mode) {
 	if (mode == cpu->privilegeMode) {
 		// Not switching modes after all
@@ -202,6 +229,7 @@ static inline void ARMStep(struct ARMCore* cpu) {
 	uint32_t opcode = cpu->prefetch[0];
 	cpu->prefetch[0] = cpu->prefetch[1];
 	cpu->gprs[ARM_PC] += WORD_SIZE_ARM;
+	MGBA_ROM_CACHE_CHECK_PC(cpu);
 	LOAD_32(cpu->prefetch[1], cpu->gprs[ARM_PC] & cpu->memory.activeMask, cpu->memory.activeRegion);
 
 	unsigned condition = opcode >> 28;
@@ -221,12 +249,13 @@ static inline void ThumbStep(struct ARMCore* cpu) {
 	uint32_t opcode = cpu->prefetch[0];
 	cpu->prefetch[0] = cpu->prefetch[1];
 	cpu->gprs[ARM_PC] += WORD_SIZE_THUMB;
+	MGBA_ROM_CACHE_CHECK_PC(cpu);
 	LOAD_16(cpu->prefetch[1], cpu->gprs[ARM_PC] & cpu->memory.activeMask, cpu->memory.activeRegion);
 	ThumbInstruction instruction = _thumbTable[opcode >> 6];
 	instruction(cpu, opcode);
 }
 
-void ARMRun(struct ARMCore* cpu) {
+MGBA_HOT void ARMRun(struct ARMCore* cpu) {
 	while (cpu->cycles >= cpu->nextEvent) {
 		cpu->irqh.processEvents(cpu);
 	}
@@ -240,7 +269,7 @@ void ARMRun(struct ARMCore* cpu) {
 	}
 }
 
-void ARMRunLoop(struct ARMCore* cpu) {
+MGBA_HOT void ARMRunLoop(struct ARMCore* cpu) {
 	if (cpu->executionMode == MODE_THUMB) {
 		while (cpu->cycles < cpu->nextEvent) {
 			ThumbStep(cpu);

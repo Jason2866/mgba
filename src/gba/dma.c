@@ -10,6 +10,13 @@
 #include <mgba/internal/gba/io.h>
 #include <mgba/internal/gba/serialize.h>
 
+#ifdef MGBA_STANDALONE
+#include <esp_attr.h>
+#define MGBA_HOT IRAM_ATTR
+#else
+#define MGBA_HOT
+#endif
+
 mLOG_DEFINE_CATEGORY(GBA_DMA, "GBA DMA", "gba.dma");
 
 static void _dmaEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
@@ -144,7 +151,7 @@ uint16_t GBADMAWriteCNT_HI(struct GBA* gba, int dma, uint16_t control) {
 	return currentDma->reg;
 }
 
-void GBADMARunHblank(struct GBA* gba, int32_t cycles) {
+MGBA_HOT void GBADMARunHblank(struct GBA* gba, int32_t cycles) {
 	struct GBAMemory* memory = &gba->memory;
 	struct GBADMA* dma;
 	bool found = false;
@@ -164,7 +171,7 @@ void GBADMARunHblank(struct GBA* gba, int32_t cycles) {
 	}
 }
 
-void GBADMARunVblank(struct GBA* gba, int32_t cycles) {
+MGBA_HOT void GBADMARunVblank(struct GBA* gba, int32_t cycles) {
 	struct GBAMemory* memory = &gba->memory;
 	struct GBADMA* dma;
 	bool found = false;
@@ -184,7 +191,7 @@ void GBADMARunVblank(struct GBA* gba, int32_t cycles) {
 	}
 }
 
-void GBADMARunDisplayStart(struct GBA* gba, int32_t cycles) {
+MGBA_HOT void GBADMARunDisplayStart(struct GBA* gba, int32_t cycles) {
 	struct GBAMemory* memory = &gba->memory;
 	struct GBADMA* dma = &memory->dma[3];
 	if (GBADMARegisterIsEnable(dma->reg) && GBADMARegisterGetTiming(dma->reg) == GBA_DMA_TIMING_CUSTOM) {

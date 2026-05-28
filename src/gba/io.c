@@ -10,6 +10,13 @@
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/serialize.h>
 
+#ifdef MGBA_STANDALONE
+#include <esp_attr.h>
+#define MGBA_HOT IRAM_ATTR
+#else
+#define MGBA_HOT
+#endif
+
 mLOG_DEFINE_CATEGORY(GBA_IO, "GBA I/O", "gba.io");
 
 const char* const GBAIORegisterNames[] = {
@@ -297,7 +304,7 @@ void GBAIOInit(struct GBA* gba) {
 	}
 }
 
-void GBAIOWrite(struct GBA* gba, uint32_t address, uint16_t value) {
+MGBA_HOT void GBAIOWrite(struct GBA* gba, uint32_t address, uint16_t value) {
 	if (address < GBA_REG_SOUND1CNT_LO && (address > GBA_REG_VCOUNT || address < GBA_REG_DISPSTAT)) {
 		gba->memory.io[address >> 1] = gba->video.renderer->writeVideoRegister(gba->video.renderer, address, value);
 		return;
@@ -766,7 +773,7 @@ bool GBAIOIsReadConstant(uint32_t address) {
 	}
 }
 
-uint16_t GBAIORead(struct GBA* gba, uint32_t address) {
+MGBA_HOT uint16_t GBAIORead(struct GBA* gba, uint32_t address) {
 	if (!GBAIOIsReadConstant(address)) {
 		// Most IO reads need to disable idle removal
 		gba->haltPending = false;

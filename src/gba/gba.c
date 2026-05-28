@@ -21,6 +21,10 @@
 #include <mgba-util/string.h>
 #include <mgba-util/vfs.h>
 
+#ifdef MGBA_ROM_CACHE
+#include "rom_cache.h"
+#endif
+
 #ifdef USE_ELF
 #include <mgba-util/elf-read.h>
 #endif
@@ -147,7 +151,15 @@ void GBAUnloadROM(struct GBA* gba) {
 			gba->yankedRomSize = 0;
 		}
 #ifndef FIXED_ROM_BUFFER
-		mappedMemoryFree(gba->memory.rom, GBA_SIZE_ROM0);
+#ifdef MGBA_ROM_CACHE
+		// The cache buffer is owned by rom_cache, not by mGBA's anonymousMemoryMap.
+		// Skipping the free here lets rom_cache_deinit handle it without a
+		// double-free.
+		if (!rom_cache_active())
+#endif
+		{
+			mappedMemoryFree(gba->memory.rom, GBA_SIZE_ROM0);
+		}
 #endif
 	}
 
@@ -475,16 +487,41 @@ bool GBALoadROM(struct GBA* gba, struct VFile* vf) {
 	}
 	gba->yankedRomSize = 0;
 	gba->memory.romMask = toPow2(gba->memory.romSize) - 1;
+#ifdef MGBA_ROM_CACHE
+	// CRC over a demand-paged ROM is expensive (each miss = SD I/O). Skip it;
+	// game-specific overrides keyed by CRC won't apply, which is acceptable
+	// for the large-ROM streaming case.
+	if (rom_cache_active()) {
+		gba->romCrc32 = 0;
+	} else {
+		gba->romCrc32 = doCrc32(gba->memory.rom, gba->pristineRomSize);
+	}
+#else
 	gba->romCrc32 = doCrc32(gba->memory.rom, gba->pristineRomSize);
+#endif
 	if (popcount32(gba->memory.romSize) != 1) {
 		// This ROM is either a bad dump or homebrew. Emulate flash cart behavior.
+		size_t newRomSize = toPow2(gba->memory.romSize);
+		if (newRomSize > GBA_SIZE_ROM0) {
+			newRomSize = GBA_SIZE_ROM0;
+		}
 #ifndef FIXED_ROM_BUFFER
-		void* newRom = anonymousMemoryMap(GBA_SIZE_ROM0);
+		void* newRom = anonymousMemoryMap(newRomSize);
+		if (!newRom) {
+			mLOG(GBA, WARN, "Couldn't expand ROM");
+			// Clear romVf and memory.rom so the caller's failure path
+			// (which closes vf separately) doesn't leave a dangling
+			// reference for the subsequent GBAUnloadROM.
+			gba->romVf = NULL;
+			gba->memory.rom = NULL;
+			return false;
+		}
 		memcpy(newRom, gba->memory.rom, gba->pristineRomSize);
+		memset((uint8_t*) newRom + gba->pristineRomSize, 0xFF, newRomSize - gba->pristineRomSize);
 		gba->memory.rom = newRom;
 #endif
-		gba->memory.romSize = GBA_SIZE_ROM0;
-		gba->memory.romMask = GBA_SIZE_ROM0 - 1;
+		gba->memory.romSize = newRomSize;
+		gba->memory.romMask = newRomSize - 1;
 		gba->isPristine = false;
 	}
 	if (gba->cpu && gba->memory.activeRegion >= GBA_REGION_ROM0) {
@@ -897,7 +934,10 @@ void GBAHitStub(struct ARMCore* cpu, uint32_t opcode) {
 	}
 #endif
 	// TODO: More sensible category?
-	mLOG(GBA, ERROR, "Stub opcode: %08x", opcode);
+	mLOG(GBA, ERROR, "Stub opcode: %08x @ PC=%08x mode=%s lr=%08x",
+	     opcode, _ARMPCAddress(cpu),
+	     cpu->executionMode == MODE_THUMB ? "T" : "A",
+	     cpu->gprs[14]);
 }
 
 void GBAIllegal(struct ARMCore* cpu, uint32_t opcode) {
