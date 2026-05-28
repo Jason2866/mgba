@@ -11,8 +11,10 @@
 #ifdef MGBA_STANDALONE
 #include <esp_attr.h>
 #define MGBA_HOT IRAM_ATTR
+#define MGBA_HOT_DATA DRAM_ATTR
 #else
 #define MGBA_HOT
+#define MGBA_HOT_DATA
 #endif
 
 // Instruction definitions
@@ -419,6 +421,6 @@ DEFINE_INSTRUCTION_THUMB(BX,
 
 DEFINE_INSTRUCTION_THUMB(SWI, cpu->irqh.swi16(cpu, opcode & 0xFF))
 
-const ThumbInstruction _thumbTable[0x400] = {
+MGBA_HOT_DATA const ThumbInstruction _thumbTable[0x400] = {
 	DECLARE_THUMB_EMITTER_BLOCK(_ThumbInstruction)
 };

@@ -19,9 +19,9 @@
 
 mLOG_DEFINE_CATEGORY(GBA_DMA, "GBA DMA", "gba.dma");
 
-static void _dmaEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
+static MGBA_HOT void _dmaEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
 
-static void GBADMAService(struct GBA* gba, int number, struct GBADMA* info);
+static MGBA_HOT void GBADMAService(struct GBA* gba, int number, struct GBADMA* info);
 
 static const int DMA_OFFSET[] = { 1, -1, 0, 1 };
 
@@ -237,7 +237,7 @@ void _dmaEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
 	}
 }
 
-void GBADMAUpdate(struct GBA* gba) {
+MGBA_HOT void GBADMAUpdate(struct GBA* gba) {
 	int i;
 	struct GBAMemory* memory = &gba->memory;
 	uint32_t currentTime = mTimingCurrentTime(&gba->timing);
@@ -364,7 +364,7 @@ void GBADMAService(struct GBA* gba, int number, struct GBADMA* info) {
 	GBADMAUpdate(gba);
 }
 
-void GBADMARecalculateCycles(struct GBA* gba) {
+MGBA_HOT void GBADMARecalculateCycles(struct GBA* gba) {
 	int i;
 	for (i = 0; i < 4; ++i) {
 		struct GBADMA* dma = &gba->memory.dma[i];

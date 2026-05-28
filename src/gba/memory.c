@@ -33,15 +33,17 @@
 // in g_rom_cache_pc_lo/hi so ARM step can detect crossings cheaply.
 uint32_t g_rom_cache_pc_lo = 0xFFFFFFFFu;
 uint32_t g_rom_cache_pc_hi = 0;
+uint32_t g_rom_cache_fast_mask = 0;
+uint32_t g_rom_cache_check_mask = 0;
 // Cache is enabled only when a paged ROM is in use; full in-memory ROMs read
 // directly from memory->rom for zero overhead.
 #define MGBA_ROM_READ32(addr) \
-	(rom_cache_active() ? rom_cache_load32(addr) : ({ uint32_t _v; LOAD_32(_v, (addr), memory->rom); _v; }))
+	(g_rom_cache_fast_mask ? rom_cache_load32(addr) : ({ uint32_t _v; LOAD_32(_v, (addr), memory->rom); _v; }))
 #define MGBA_ROM_READ16(addr) \
-	(rom_cache_active() ? rom_cache_load16(addr) : ({ uint16_t _v; LOAD_16(_v, (addr), memory->rom); _v; }))
+	(g_rom_cache_fast_mask ? rom_cache_load16(addr) : ({ uint16_t _v; LOAD_16(_v, (addr), memory->rom); _v; }))
 #define MGBA_ROM_READ8(addr) \
-	(rom_cache_active() ? rom_cache_load8(addr) : ((const uint8_t*)memory->rom)[(addr)])
-#define MGBA_ROM_BACKED      (rom_cache_active() || memory->rom != NULL)
+	(g_rom_cache_fast_mask ? rom_cache_load8(addr) : ((const uint8_t*)memory->rom)[(addr)])
+#define MGBA_ROM_BACKED      (g_rom_cache_fast_mask || memory->rom != NULL)
 #else
 #define MGBA_ROM_READ32(addr) ({ uint32_t _v; LOAD_32(_v, (addr), memory->rom); _v; })
 #define MGBA_ROM_READ16(addr) ({ uint16_t _v; LOAD_16(_v, (addr), memory->rom); _v; })
@@ -59,9 +61,9 @@ static int16_t  _agbPrintLoad(struct GBA* gba, uint32_t address);
 static uint8_t _deadbeef[4] = { 0x10, 0xB7, 0x10, 0xE7 }; // Illegal instruction on both ARM and Thumb
 static const uint32_t _agbPrintFunc = 0x4770DFFA; // swi 0xFA; bx lr
 
-static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t region);
-static int32_t GBAMemoryStall(struct ARMCore* cpu, int32_t wait);
-static int32_t GBAMemoryStallVRAM(struct GBA* gba, int32_t wait, int extra);
+static MGBA_HOT void GBASetActiveRegion(struct ARMCore* cpu, uint32_t region);
+int32_t GBAMemoryStall(struct ARMCore* cpu, int32_t wait);
+int32_t GBAMemoryStallVRAM(struct GBA* gba, int32_t wait, int extra);
 
 static const char GBA_BASE_WAITSTATES[16] = { 0, 0, 2, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4 };
 static const char GBA_BASE_WAITSTATES_32[16] = { 0, 0, 5, 0, 0, 1, 1, 0, 7, 7, 9, 9, 13, 13, 9 };
@@ -72,6 +74,14 @@ static const char GBA_ROM_WAITSTATES_SEQ[] = { 2, 1, 4, 1, 8, 1 };
 
 void GBAMemoryInit(struct GBA* gba) {
 	struct ARMCore* cpu = gba->cpu;
+#ifdef MGBA_ROM_CACHE
+	g_rom_cache_fast_mask = rom_cache_active() ? 0xFFFFFFFFu : 0;
+	g_rom_cache_check_mask = rom_cache_active() ? 0xFFFFFFFFu : 0;
+	if (!g_rom_cache_fast_mask) {
+		g_rom_cache_pc_lo = 0;
+		g_rom_cache_pc_hi = 0xFFFFFFFFu;
+	}
+#endif
 	cpu->memory.load32 = GBALoad32;
 	cpu->memory.load16 = GBALoad16;
 	cpu->memory.load8 = GBALoad8;
@@ -352,7 +362,7 @@ static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t address) {
 		// In paged-ROM mode the activeRegion/Mask are page-scoped, so we must
 		// re-enter the switch to remap whenever PC crosses a page boundary.
 		bool in_rom = (newRegion >= GBA_REGION_ROM0 && newRegion <= GBA_REGION_ROM2_EX);
-		bool need_remap = in_rom && rom_cache_active() &&
+		bool need_remap = in_rom && g_rom_cache_fast_mask &&
 		                  (address < g_rom_cache_pc_lo || address >= g_rom_cache_pc_hi);
 		if (!need_remap && (newRegion < GBA_REGION_ROM0 || (address & (GBA_SIZE_ROM0 - 1)) < memory->romSize)) {
 			return;
@@ -412,7 +422,7 @@ static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t address) {
 	case GBA_REGION_ROM2_EX:
 		cpu->memory.accessSource = mACCESS_PROGRAM;
 #ifdef MGBA_ROM_CACHE
-		if (rom_cache_active()) {
+		if (g_rom_cache_fast_mask) {
 			uint32_t rom_off = address & memory->romMask;
 			const uint8_t *slot = rom_cache_page_for_addr(rom_off);
 			// Point activeRegion directly at the cached page; use PAGE_MASK so
@@ -463,7 +473,7 @@ static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t address) {
 #ifdef MGBA_ROM_CACHE
 	// Non-ROM regions and the no-cache (full-load) case don't need page checks;
 	// keep the ARM-step fast path always-succeeding via an open window.
-	if (!rom_cache_active() || newRegion < GBA_REGION_ROM0 || newRegion > GBA_REGION_ROM2_EX) {
+	if (!g_rom_cache_fast_mask || newRegion < GBA_REGION_ROM0 || newRegion > GBA_REGION_ROM2_EX) {
 		g_rom_cache_pc_lo = 0;
 		g_rom_cache_pc_hi = 0xFFFFFFFFu;
 	}
@@ -1574,7 +1584,7 @@ void GBAPatch8(struct ARMCore* cpu, uint32_t address, int8_t value, int8_t* old)
 		} \
 	}
 
-uint32_t GBALoadMultiple(struct ARMCore* cpu, uint32_t address, int mask, enum LSMDirection direction, int* cycleCounter) {
+MGBA_HOT uint32_t GBALoadMultiple(struct ARMCore* cpu, uint32_t address, int mask, enum LSMDirection direction, int* cycleCounter) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	uint32_t value;
@@ -1695,7 +1705,7 @@ uint32_t GBALoadMultiple(struct ARMCore* cpu, uint32_t address, int mask, enum L
 		} \
 	}
 
-uint32_t GBAStoreMultiple(struct ARMCore* cpu, uint32_t address, int mask, enum LSMDirection direction, int* cycleCounter) {
+MGBA_HOT uint32_t GBAStoreMultiple(struct ARMCore* cpu, uint32_t address, int mask, enum LSMDirection direction, int* cycleCounter) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	uint32_t value;
@@ -1869,7 +1879,7 @@ void GBAAdjustEWRAMWaitstates(struct GBA* gba, uint16_t parameters) {
 	}
 }
 
-int32_t GBAMemoryStall(struct ARMCore* cpu, int32_t wait) {
+MGBA_HOT int32_t GBAMemoryStall(struct ARMCore* cpu, int32_t wait) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 
@@ -1913,7 +1923,7 @@ int32_t GBAMemoryStall(struct ARMCore* cpu, int32_t wait) {
 	return wait;
 }
 
-int32_t GBAMemoryStallVRAM(struct GBA* gba, int32_t wait, int extra) {
+MGBA_HOT int32_t GBAMemoryStallVRAM(struct GBA* gba, int32_t wait, int extra) {
 	static const uint16_t stallLUT[32] = {
 		GBA_VSTALL_T4(0) | GBA_VSTALL_A3,
 		GBA_VSTALL_T4(1) | GBA_VSTALL_A3,

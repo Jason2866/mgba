@@ -24,7 +24,11 @@
 // effectively a no-op outside ROM execution.
 extern uint32_t g_rom_cache_pc_lo;
 extern uint32_t g_rom_cache_pc_hi;
+extern uint32_t g_rom_cache_check_mask;
 static inline IRAM_ATTR void rom_cache_check_pc(struct ARMCore *cpu) {
+	if (__builtin_expect(!g_rom_cache_check_mask, 1)) {
+		return;
+	}
 	uint32_t pc = cpu->gprs[ARM_PC];
 	if (__builtin_expect(pc >= g_rom_cache_pc_lo && pc < g_rom_cache_pc_hi, 1)) {
 		return;
@@ -255,10 +259,53 @@ static inline void ThumbStep(struct ARMCore* cpu) {
 	instruction(cpu, opcode);
 }
 
+#ifdef MGBA_ROM_CACHE
+static inline void ARMStepNoCache(struct ARMCore* cpu) {
+	uint32_t opcode = cpu->prefetch[0];
+	cpu->prefetch[0] = cpu->prefetch[1];
+	cpu->gprs[ARM_PC] += WORD_SIZE_ARM;
+	LOAD_32(cpu->prefetch[1], cpu->gprs[ARM_PC] & cpu->memory.activeMask, cpu->memory.activeRegion);
+
+	unsigned condition = opcode >> 28;
+	if (condition != 0xE) {
+		unsigned flags = cpu->cpsr.flags >> 4;
+		bool conditionMet = conditionLut[condition] & (1 << flags);
+		if (!conditionMet) {
+			cpu->cycles += ARM_PREFETCH_CYCLES;
+			return;
+		}
+	}
+	ARMInstruction instruction = _armTable[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0x00F)];
+	instruction(cpu, opcode);
+}
+
+static inline void ThumbStepNoCache(struct ARMCore* cpu) {
+	uint32_t opcode = cpu->prefetch[0];
+	cpu->prefetch[0] = cpu->prefetch[1];
+	cpu->gprs[ARM_PC] += WORD_SIZE_THUMB;
+	LOAD_16(cpu->prefetch[1], cpu->gprs[ARM_PC] & cpu->memory.activeMask, cpu->memory.activeRegion);
+	ThumbInstruction instruction = _thumbTable[opcode >> 6];
+	instruction(cpu, opcode);
+}
+#endif
+
 MGBA_HOT void ARMRun(struct ARMCore* cpu) {
 	while (cpu->cycles >= cpu->nextEvent) {
 		cpu->irqh.processEvents(cpu);
 	}
+#ifdef MGBA_ROM_CACHE
+	if (__builtin_expect(!g_rom_cache_check_mask, 1)) {
+		if (cpu->executionMode == MODE_THUMB) {
+			ThumbStepNoCache(cpu);
+		} else {
+			ARMStepNoCache(cpu);
+		}
+		while (cpu->cycles >= cpu->nextEvent) {
+			cpu->irqh.processEvents(cpu);
+		}
+		return;
+	}
+#endif
 	if (cpu->executionMode == MODE_THUMB) {
 		ThumbStep(cpu);
 	} else {
@@ -270,6 +317,21 @@ MGBA_HOT void ARMRun(struct ARMCore* cpu) {
 }
 
 MGBA_HOT void ARMRunLoop(struct ARMCore* cpu) {
+#ifdef MGBA_ROM_CACHE
+	if (__builtin_expect(!g_rom_cache_check_mask, 1)) {
+		if (cpu->executionMode == MODE_THUMB) {
+			while (cpu->cycles < cpu->nextEvent) {
+				ThumbStepNoCache(cpu);
+			}
+		} else {
+			while (cpu->cycles < cpu->nextEvent) {
+				ARMStepNoCache(cpu);
+			}
+		}
+		cpu->irqh.processEvents(cpu);
+		return;
+	}
+#endif
 	if (cpu->executionMode == MODE_THUMB) {
 		while (cpu->cycles < cpu->nextEvent) {
 			ThumbStep(cpu);

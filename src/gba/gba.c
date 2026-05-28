@@ -25,6 +25,13 @@
 #include "rom_cache.h"
 #endif
 
+#ifdef MGBA_STANDALONE
+#include <esp_attr.h>
+#define MGBA_HOT IRAM_ATTR
+#else
+#define MGBA_HOT
+#endif
+
 #ifdef USE_ELF
 #include <mgba-util/elf-read.h>
 #endif
@@ -49,13 +56,13 @@ static void GBACP0Process(struct ARMCore* cpu, int crn, int crm, int crd, int op
 static int32_t GBACP14Read(struct ARMCore* cpu, int crn, int crm, int opcode1, int opcode2);
 static void GBACP14Write(struct ARMCore* cpu, int crn, int crm, int opcode1, int opcode2, int32_t value);
 static void GBAInterruptHandlerInit(struct ARMInterruptHandler* irqh);
-static void GBAProcessEvents(struct ARMCore* cpu);
+static MGBA_HOT void GBAProcessEvents(struct ARMCore* cpu);
 static void GBAHitStub(struct ARMCore* cpu, uint32_t opcode);
 static void GBAIllegal(struct ARMCore* cpu, uint32_t opcode);
 static void GBABreakpoint(struct ARMCore* cpu, int immediate);
-static void GBATestIRQNoDelay(struct ARMCore* cpu);
+static MGBA_HOT void GBATestIRQNoDelay(struct ARMCore* cpu);
 
-static void _triggerIRQ(struct mTiming*, void* user, uint32_t cyclesLate);
+static MGBA_HOT void _triggerIRQ(struct mTiming*, void* user, uint32_t cyclesLate);
 
 #ifdef ENABLE_DEBUGGERS
 static bool _setSoftwareBreakpoint(struct ARMDebugger*, uint32_t address, enum ExecutionMode mode, uint32_t* opcode);
@@ -618,7 +625,7 @@ void GBAApplyPatch(struct GBA* gba, struct Patch* patch) {
 	gba->romCrc32 = doCrc32(gba->memory.rom, gba->memory.romSize);
 }
 
-void GBARaiseIRQ(struct GBA* gba, enum GBAIRQ irq, uint32_t cyclesLate) {
+MGBA_HOT void GBARaiseIRQ(struct GBA* gba, enum GBAIRQ irq, uint32_t cyclesLate) {
 	gba->memory.io[GBA_REG(IF)] |= 1 << irq;
 	GBATestIRQ(gba, cyclesLate);
 }
@@ -628,7 +635,7 @@ void GBATestIRQNoDelay(struct ARMCore* cpu) {
 	GBATestIRQ(gba, 0);
 }
 
-void GBATestIRQ(struct GBA* gba, uint32_t cyclesLate) {
+MGBA_HOT void GBATestIRQ(struct GBA* gba, uint32_t cyclesLate) {
 	if (gba->memory.io[GBA_REG(IE)] & gba->memory.io[GBA_REG(IF)]) {
 		if (!mTimingIsScheduled(&gba->timing, &gba->irqEvent)) {
 			mTimingSchedule(&gba->timing, &gba->irqEvent, GBA_IRQ_DELAY - cyclesLate);
@@ -670,7 +677,7 @@ void GBADebug(struct GBA* gba, uint16_t flags) {
 	gba->debugFlags = GBADebugFlagsClearSend(gba->debugFlags);
 }
 
-void GBAInterrupt(struct GBA* gba) {
+MGBA_HOT void GBAInterrupt(struct GBA* gba) {
 	gba->earlyExit = true;
 	mTimingInterrupt(&gba->timing);
 }
