@@ -363,6 +363,18 @@ MGBA_HOT void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp) {
 
 	int maxSample = 2 << GBARegisterSOUNDBIASGetResolution(audio->soundbias);
 	int sample;
+	if (UNLIKELY(audio->masterVolume == 0)) {
+		int skipped = audio->sampleIndex;
+		if (timestamp >= audio->sampleInterval) {
+			skipped += timestamp / audio->sampleInterval;
+		}
+		if (skipped >= maxSample) {
+			audio->lastSample += (skipped / maxSample) * SAMPLE_INTERVAL;
+			skipped %= maxSample;
+		}
+		audio->sampleIndex = skipped;
+		return;
+	}
 #ifdef MGBA_ESP_FAST_AUDIO_OFF
 	for (sample = audio->sampleIndex; timestamp >= audio->sampleInterval && sample < maxSample; ++sample, timestamp -= audio->sampleInterval) {
 		audio->currentSamples[sample].left = 0;
@@ -425,6 +437,10 @@ MGBA_HOT static void _sample(struct mTiming* timing, void* user, uint32_t cycles
 	int samples = 2 << GBARegisterSOUNDBIASGetResolution(audio->soundbias);
 	memset(audio->chA.samples, audio->chA.samples[samples - 1], sizeof(audio->chA.samples));
 	memset(audio->chB.samples, audio->chB.samples[samples - 1], sizeof(audio->chB.samples));
+	if (UNLIKELY(audio->masterVolume == 0)) {
+		mTimingSchedule(timing, &audio->sampleEvent, (SAMPLE_INTERVAL << 4) - cyclesLate);
+		return;
+	}
 
 	mCoreSyncLockAudio(audio->p->sync);
 	mAudioBufferWrite(&audio->psg.buffer, (int16_t*) audio->currentSamples, samples);

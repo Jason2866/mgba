@@ -9,6 +9,13 @@
 #include <mgba/internal/arm/emitter-arm.h>
 #include <mgba/internal/arm/isa-inlines.h>
 
+#ifdef MGBA_STANDALONE
+#include <esp_attr.h>
+#define MGBA_HOT IRAM_ATTR
+#else
+#define MGBA_HOT
+#endif
+
 #define PSR_USER_MASK   0xF0000000
 #define PSR_PRIV_MASK   0x000000CF
 #define PSR_STATE_MASK  0x00000020
@@ -276,7 +283,7 @@ ATTRIBUTE_NOINLINE static void _neutralS(struct ARMCore* cpu, int32_t d) {
 	currentCycles += cpu->memory.activeNonseqCycles32 - cpu->memory.activeSeqCycles32;
 
 #define DEFINE_INSTRUCTION_ARM(NAME, BODY) \
-	static void _ARMInstruction ## NAME (struct ARMCore* cpu, uint32_t opcode) { \
+	MGBA_HOT static void _ARMInstruction ## NAME (struct ARMCore* cpu, uint32_t opcode) { \
 		int currentCycles = ARM_PREFETCH_CYCLES; \
 		BODY; \
 		cpu->cycles += currentCycles; \

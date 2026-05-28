@@ -195,7 +195,13 @@ MGBA_HOT void _startHdraw(struct mTiming* timing, void* context, uint32_t cycles
 			GBARaiseIRQ(video->p, GBA_IRQ_VBLANK, cyclesLate);
 		}
 		GBAFrameEnded(video->p);
+#ifdef MGBA_STANDALONE
+		if (video->p->sync) {
+			mCoreSyncPostFrame(video->p->sync);
+		}
+#else
 		mCoreSyncPostFrame(video->p->sync);
+#endif
 		--video->frameskipCounter;
 		if (video->frameskipCounter < 0) {
 			video->frameskipCounter = video->frameskip;
