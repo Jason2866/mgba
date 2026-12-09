@@ -7,6 +7,13 @@
 
 #include <mgba/internal/gba/gba.h>
 
+#ifdef MGBA_STANDALONE
+#include <esp_attr.h>
+#define MGBA_HOT IRAM_ATTR
+#else
+#define MGBA_HOT
+#endif
+
 #define BACKGROUND_TEXT_SELECT_CHARACTER \
 	xBase = localX & 0xF8; \
 	if (background->size & 1) { \
@@ -483,6 +490,9 @@
 		return; \
 	}
 
+// Note: NOT putting Mode 0 background renderer in IRAM. It expands to ~47KB
+// (due to macro instantiation across blend/objwin/16-color/256-color variants),
+// which would crowd out the 288KB EWRAM+IWRAM block allocation done at startup.
 void GBAVideoSoftwareRendererDrawBackgroundMode0(struct GBAVideoSoftwareRenderer* renderer, struct GBAVideoSoftwareBackground* background, int y) {
 	int inX = (renderer->start + background->x - background->offsetX) & 0x1FF;
 	int length = renderer->end - renderer->start;

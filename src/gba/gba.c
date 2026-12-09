@@ -21,6 +21,17 @@
 #include <mgba-util/string.h>
 #include <mgba-util/vfs.h>
 
+#ifdef MGBA_ROM_CACHE
+#include "rom_cache.h"
+#endif
+
+#ifdef MGBA_STANDALONE
+#include <esp_attr.h>
+#define MGBA_HOT IRAM_ATTR
+#else
+#define MGBA_HOT
+#endif
+
 #ifdef USE_ELF
 #include <mgba-util/elf-read.h>
 #endif
@@ -45,13 +56,13 @@ static void GBACP0Process(struct ARMCore* cpu, int crn, int crm, int crd, int op
 static int32_t GBACP14Read(struct ARMCore* cpu, int crn, int crm, int opcode1, int opcode2);
 static void GBACP14Write(struct ARMCore* cpu, int crn, int crm, int opcode1, int opcode2, int32_t value);
 static void GBAInterruptHandlerInit(struct ARMInterruptHandler* irqh);
-static void GBAProcessEvents(struct ARMCore* cpu);
+static MGBA_HOT void GBAProcessEvents(struct ARMCore* cpu);
 static void GBAHitStub(struct ARMCore* cpu, uint32_t opcode);
 static void GBAIllegal(struct ARMCore* cpu, uint32_t opcode);
 static void GBABreakpoint(struct ARMCore* cpu, int immediate);
-static void GBATestIRQNoDelay(struct ARMCore* cpu);
+static MGBA_HOT void GBATestIRQNoDelay(struct ARMCore* cpu);
 
-static void _triggerIRQ(struct mTiming*, void* user, uint32_t cyclesLate);
+static MGBA_HOT void _triggerIRQ(struct mTiming*, void* user, uint32_t cyclesLate);
 
 #ifdef ENABLE_DEBUGGERS
 static bool _setSoftwareBreakpoint(struct ARMDebugger*, uint32_t address, enum ExecutionMode mode, uint32_t* opcode);
@@ -147,7 +158,15 @@ void GBAUnloadROM(struct GBA* gba) {
 			gba->yankedRomSize = 0;
 		}
 #ifndef FIXED_ROM_BUFFER
-		mappedMemoryFree(gba->memory.rom, GBA_SIZE_ROM0);
+#ifdef MGBA_ROM_CACHE
+		// The cache buffer is owned by rom_cache, not by mGBA's anonymousMemoryMap.
+		// Skipping the free here lets rom_cache_deinit handle it without a
+		// double-free.
+		if (!rom_cache_active())
+#endif
+		{
+			mappedMemoryFree(gba->memory.rom, GBA_SIZE_ROM0);
+		}
 #endif
 	}
 
@@ -472,16 +491,41 @@ bool GBALoadROM(struct GBA* gba, struct VFile* vf) {
 	}
 	gba->yankedRomSize = 0;
 	gba->memory.romMask = toPow2(gba->memory.romSize) - 1;
+#ifdef MGBA_ROM_CACHE
+	// CRC over a demand-paged ROM is expensive (each miss = SD I/O). Skip it;
+	// game-specific overrides keyed by CRC won't apply, which is acceptable
+	// for the large-ROM streaming case.
+	if (rom_cache_active()) {
+		gba->romCrc32 = 0;
+	} else {
+		gba->romCrc32 = doCrc32(gba->memory.rom, gba->pristineRomSize);
+	}
+#else
 	gba->romCrc32 = doCrc32(gba->memory.rom, gba->pristineRomSize);
+#endif
 	if (popcount32(gba->memory.romSize) != 1) {
 		// This ROM is either a bad dump or homebrew. Emulate flash cart behavior.
+		size_t newRomSize = toPow2(gba->memory.romSize);
+		if (newRomSize > GBA_SIZE_ROM0) {
+			newRomSize = GBA_SIZE_ROM0;
+		}
 #ifndef FIXED_ROM_BUFFER
-		void* newRom = anonymousMemoryMap(GBA_SIZE_ROM0);
+		void* newRom = anonymousMemoryMap(newRomSize);
+		if (!newRom) {
+			mLOG(GBA, WARN, "Couldn't expand ROM");
+			// Clear romVf and memory.rom so the caller's failure path
+			// (which closes vf separately) doesn't leave a dangling
+			// reference for the subsequent GBAUnloadROM.
+			gba->romVf = NULL;
+			gba->memory.rom = NULL;
+			return false;
+		}
 		memcpy(newRom, gba->memory.rom, gba->pristineRomSize);
+		memset((uint8_t*) newRom + gba->pristineRomSize, 0xFF, newRomSize - gba->pristineRomSize);
 		gba->memory.rom = newRom;
 #endif
-		gba->memory.romSize = GBA_SIZE_ROM0;
-		gba->memory.romMask = GBA_SIZE_ROM0 - 1;
+		gba->memory.romSize = newRomSize;
+		gba->memory.romMask = newRomSize - 1;
 		gba->isPristine = false;
 	}
 	if (gba->cpu && gba->memory.activeRegion >= GBA_REGION_ROM0) {
@@ -578,7 +622,7 @@ void GBAApplyPatch(struct GBA* gba, struct Patch* patch) {
 	gba->romCrc32 = doCrc32(gba->memory.rom, gba->memory.romSize);
 }
 
-void GBARaiseIRQ(struct GBA* gba, enum GBAIRQ irq, uint32_t cyclesLate) {
+MGBA_HOT void GBARaiseIRQ(struct GBA* gba, enum GBAIRQ irq, uint32_t cyclesLate) {
 	gba->memory.io[GBA_REG(IF)] |= 1 << irq;
 	GBATestIRQ(gba, cyclesLate);
 }
@@ -588,7 +632,7 @@ void GBATestIRQNoDelay(struct ARMCore* cpu) {
 	GBATestIRQ(gba, 0);
 }
 
-void GBATestIRQ(struct GBA* gba, uint32_t cyclesLate) {
+MGBA_HOT void GBATestIRQ(struct GBA* gba, uint32_t cyclesLate) {
 	if (gba->memory.io[GBA_REG(IE)] & gba->memory.io[GBA_REG(IF)]) {
 		if (!mTimingIsScheduled(&gba->timing, &gba->irqEvent)) {
 			mTimingSchedule(&gba->timing, &gba->irqEvent, GBA_IRQ_DELAY - cyclesLate);
@@ -630,7 +674,7 @@ void GBADebug(struct GBA* gba, uint16_t flags) {
 	gba->debugFlags = GBADebugFlagsClearSend(gba->debugFlags);
 }
 
-void GBAInterrupt(struct GBA* gba) {
+MGBA_HOT void GBAInterrupt(struct GBA* gba) {
 	gba->earlyExit = true;
 	mTimingInterrupt(&gba->timing);
 }
@@ -894,7 +938,10 @@ void GBAHitStub(struct ARMCore* cpu, uint32_t opcode) {
 	}
 #endif
 	// TODO: More sensible category?
-	mLOG(GBA, ERROR, "Stub opcode: %08x", opcode);
+	mLOG(GBA, ERROR, "Stub opcode: %08x @ PC=%08x mode=%s lr=%08x",
+	     opcode, _ARMPCAddress(cpu),
+	     cpu->executionMode == MODE_THUMB ? "T" : "A",
+	     cpu->gprs[14]);
 }
 
 void GBAIllegal(struct ARMCore* cpu, uint32_t opcode) {

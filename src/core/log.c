@@ -119,7 +119,7 @@ void mLog(int category, enum mLogLevel level, const char* format, ...) {
 		if (!context->filter || mLogFilterTest(context->filter, category, level)) {
 			context->log(context, category, level, format, args);
 		}
-	} else {
+	} else if (level & (mLOG_FATAL | mLOG_ERROR)) {
 		printf("%s: ", mLogCategoryName(category));
 		vprintf(format, args);
 		printf("\n");

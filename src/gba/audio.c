@@ -13,6 +13,13 @@
 #include <mgba/internal/gba/serialize.h>
 #include <mgba/internal/gba/video.h>
 
+#ifdef MGBA_STANDALONE
+#include <esp_attr.h>
+#define MGBA_HOT IRAM_ATTR
+#else
+#define MGBA_HOT
+#endif
+
 #define MP2K_LOCK_MAX 8
 
 mLOG_DEFINE_CATEGORY(GBA_AUDIO, "GBA Audio", "gba.audio");
@@ -358,12 +365,30 @@ static int _applyBias(struct GBAAudio* audio, int sample) {
 	return ((sample - GBARegisterSOUNDBIASGetBias(audio->soundbias)) * audio->masterVolume * 3) >> 4;
 }
 
-void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp) {
+MGBA_HOT void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp) {
 	timestamp -= audio->lastSample;
 	timestamp -= audio->sampleIndex * audio->sampleInterval; // TODO: This can break if the interval changes between samples
 
 	int maxSample = 2 << GBARegisterSOUNDBIASGetResolution(audio->soundbias);
 	int sample;
+	if (UNLIKELY(audio->masterVolume == 0)) {
+		int skipped = audio->sampleIndex;
+		if (timestamp >= audio->sampleInterval) {
+			skipped += timestamp / audio->sampleInterval;
+		}
+		if (skipped >= maxSample) {
+			audio->lastSample += (skipped / maxSample) * SAMPLE_INTERVAL;
+			skipped %= maxSample;
+		}
+		audio->sampleIndex = skipped;
+		return;
+	}
+#ifdef MGBA_ESP_FAST_AUDIO_OFF
+	for (sample = audio->sampleIndex; timestamp >= audio->sampleInterval && sample < maxSample; ++sample, timestamp -= audio->sampleInterval) {
+		audio->currentSamples[sample].left = 0;
+		audio->currentSamples[sample].right = 0;
+	}
+#else
 	for (sample = audio->sampleIndex; timestamp >= audio->sampleInterval && sample < maxSample; ++sample, timestamp -= audio->sampleInterval) {
 		int16_t sampleLeft = 0;
 		int16_t sampleRight = 0;
@@ -398,6 +423,7 @@ void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp) {
 		audio->currentSamples[sample].left = sampleLeft;
 		audio->currentSamples[sample].right = sampleRight;
 	}
+#endif
 
 	audio->sampleIndex = sample;
 	if (sample == maxSample) {
@@ -406,13 +432,23 @@ void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp) {
 	}
 }
 
-static void _sample(struct mTiming* timing, void* user, uint32_t cyclesLate) {
+MGBA_HOT static void _sample(struct mTiming* timing, void* user, uint32_t cyclesLate) {
 	struct GBAAudio* audio = user;
+#ifdef MGBA_ESP_FAST_AUDIO_OFF
+	// Audio output is disabled; skip sampling, ring-buffer writes and rate sync entirely.
+	// Reschedule far in the future so callback overhead is negligible.
+	mTimingSchedule(timing, &audio->sampleEvent, (SAMPLE_INTERVAL << 4) - cyclesLate);
+	return;
+#endif
 	GBAAudioSample(audio, mTimingCurrentTime(&audio->p->timing) - cyclesLate);
 
 	int samples = 2 << GBARegisterSOUNDBIASGetResolution(audio->soundbias);
 	memset(audio->chA.samples, audio->chA.samples[samples - 1], sizeof(audio->chA.samples));
 	memset(audio->chB.samples, audio->chB.samples[samples - 1], sizeof(audio->chB.samples));
+	if (UNLIKELY(audio->masterVolume == 0)) {
+		mTimingSchedule(timing, &audio->sampleEvent, (SAMPLE_INTERVAL << 4) - cyclesLate);
+		return;
+	}
 
 	mCoreSyncLockAudio(audio->p->sync);
 	mAudioBufferWrite(&audio->psg.buffer, (int16_t*) audio->currentSamples, samples);

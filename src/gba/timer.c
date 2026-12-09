@@ -8,9 +8,16 @@
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/io.h>
 
+#ifdef MGBA_STANDALONE
+#include <esp_attr.h>
+#define MGBA_HOT IRAM_ATTR
+#else
+#define MGBA_HOT
+#endif
+
 #define GBA_REG_TMCNT_LO(X) (GBA_REG_TM0CNT_LO + ((X) << 2))
 
-static void GBATimerUpdate(struct GBA* gba, int timerId, uint32_t cyclesLate) {
+static MGBA_HOT void GBATimerUpdate(struct GBA* gba, int timerId, uint32_t cyclesLate) {
 	struct GBATimer* timer = &gba->timers[timerId];
 	if (GBATimerFlagsIsCountUp(timer->flags)) {
 		gba->memory.io[GBA_REG_TMCNT_LO(timerId) >> 1] = timer->reload;
@@ -43,22 +50,22 @@ static void GBATimerUpdate(struct GBA* gba, int timerId, uint32_t cyclesLate) {
 	}
 }
 
-static void GBATimerUpdate0(struct mTiming* timing, void* context, uint32_t cyclesLate) {
+static MGBA_HOT void GBATimerUpdate0(struct mTiming* timing, void* context, uint32_t cyclesLate) {
 	UNUSED(timing);
 	GBATimerUpdate(context, 0, cyclesLate);
 }
 
-static void GBATimerUpdate1(struct mTiming* timing, void* context, uint32_t cyclesLate) {
+static MGBA_HOT void GBATimerUpdate1(struct mTiming* timing, void* context, uint32_t cyclesLate) {
 	UNUSED(timing);
 	GBATimerUpdate(context, 1, cyclesLate);
 }
 
-static void GBATimerUpdate2(struct mTiming* timing, void* context, uint32_t cyclesLate) {
+static MGBA_HOT void GBATimerUpdate2(struct mTiming* timing, void* context, uint32_t cyclesLate) {
 	UNUSED(timing);
 	GBATimerUpdate(context, 2, cyclesLate);
 }
 
-static void GBATimerUpdate3(struct mTiming* timing, void* context, uint32_t cyclesLate) {
+static MGBA_HOT void GBATimerUpdate3(struct mTiming* timing, void* context, uint32_t cyclesLate) {
 	UNUSED(timing);
 	GBATimerUpdate(context, 3, cyclesLate);
 }
@@ -83,7 +90,7 @@ void GBATimerInit(struct GBA* gba) {
 	gba->timers[3].event.priority = 0x23;
 }
 
-void GBATimerUpdateRegister(struct GBA* gba, int timer, int32_t cyclesLate) {
+MGBA_HOT void GBATimerUpdateRegister(struct GBA* gba, int timer, int32_t cyclesLate) {
 	struct GBATimer* currentTimer = &gba->timers[timer];
 	if (!GBATimerFlagsIsEnable(currentTimer->flags) || GBATimerFlagsIsCountUp(currentTimer->flags)) {
 		return;
@@ -117,7 +124,7 @@ void GBATimerWriteTMCNT_LO(struct GBA* gba, int timer, uint16_t reload) {
 	gba->timers[timer].reload = reload;
 }
 
-void GBATimerWriteTMCNT_HI(struct GBA* gba, int timer, uint16_t control) {
+MGBA_HOT void GBATimerWriteTMCNT_HI(struct GBA* gba, int timer, uint16_t control) {
 	struct GBATimer* currentTimer = &gba->timers[timer];
 	GBATimerUpdateRegister(gba, timer, 0);
 
